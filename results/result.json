@@ -1,0 +1,17 @@
+{
+ "name": "sslb_wmse",
+ "group": "SSL_B",
+ "stage": "S-train",
+ "verdict": "fail",
+ "reason": "probe not above random-init",
+ "metric": "linear-probe top-1 (36 classes)",
+ "value": 0.6364,
+ "chance": 0.773,
+ "first10_loss": 0.53455,
+ "last10_loss": 0.03344,
+ "gpu_h": 0.141,
+ "gpu": "0",
+ "seed": 777,
+ "date": "2026-12-26 09:39",
+ "notes": "W-MSE (Ermolov et al. 2021): Cholesky whitening of the batch embeddings (dim 64, sub-batches of 128), MSE between normalised whitened views; 4000 steps x 128 crops; seed 777"
+}
