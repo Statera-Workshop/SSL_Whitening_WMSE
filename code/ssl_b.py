@@ -51,6 +51,17 @@ NOTES = {
                  "same sequence position, the query with randomly dropped frames (Workshop: random temporal "
                  "dropping instead of the adversarial generator)",
 }
+NOTES.update({   # 12-31 holiday wave: robot / video SSL B on the same clip protocol
+    "tcn": "TCN (Sermanet et al. 2018), single-view: triplet loss (margin 0.2, normalised features) - anchor clip, "
+           "positive clip shifted by 1 frame, negative clip >= 8 frames away in the same sequence",
+    "vip": "VIP (Ma et al. 2023): value-implicit pre-training - V(o; g) = -||phi(o) - phi(g)||, goal = the last "
+           "clip of a 24-frame window; loss (1 - gamma) E[-V(o_0; g)] + log E exp(-(r + gamma V(o_t+1; g) - "
+           "V(o_t; g))), r = -1, gamma 0.98",
+    "coclr": "CoCLR (Han et al. 2020) reduced: RGB encoder and frame-difference encoder (Workshop substitute for "
+             "TV-L1 flow); stage 1 (first half): InfoNCE per modality (tau 0.1, queue 2048); stage 2: the RGB "
+             "encoder's positives are extended by the 5 nearest queue entries in the frame-difference space "
+             "(multi-instance InfoNCE), and vice versa; probe on the RGB encoder",
+})
 IMG = ("simclr_v2", "nnclr", "wmse", "pirl", "cmc", "moco_v3")
 
 
@@ -213,6 +224,11 @@ def main():
         idx = torch.clamp(torch.arange(i, i + stride * length, stride, device=dev), max=n - 1)
         return frames[k][idx]
 
+    def clip_from(k, i, length=T):
+        n = len(frames[k])
+        idx = torch.clamp(torch.arange(i, i + length, device=dev), 0, n - 1)
+        return frames[k][idx]
+
     def batch(fn):
         xs, ys = zip(*[fn() for _ in range(bs)])
         x = to_clip(torch.stack(xs))
@@ -248,16 +264,106 @@ def main():
 
     net = VideoViT().to(dev)
     ref_net = copy.deepcopy(net).eval()
-    if m == "videomoco":
+    if m in ("tcn", "vip", "coclr"):
+        head = mlp(192, 512, 128).to(dev)
+        extra = nn.ModuleList()
+        if m == "coclr":
+            net2, head2 = VideoViT().to(dev), mlp(192, 512, 128).to(dev)
+            k1, k2 = copy.deepcopy(net), copy.deepcopy(net2)
+            kh1, kh2 = copy.deepcopy(head), copy.deepcopy(head2)
+            extra.extend([net2, head2])
+            Q1 = F.normalize(torch.randn(2048, 128, device=dev), dim=1)
+            Q2 = F.normalize(torch.randn(2048, 128, device=dev), dim=1)
+        params = list(net.parameters()) + list(head.parameters()) + list(extra.parameters())
+        opt = torch.optim.AdamW(params, 1.5e-4, weight_decay=0.05)
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda i: min(1.0, (i + 1) / 200))
+
+        def diff(u8):                                    # frame-difference "motion" clip, uint8-like range
+            d = (u8[:, 1:].float() - u8[:, :-1].float())
+            d = torch.cat([d, d[:, -1:]], 1)
+            return (d / 2 + 127.5).clamp(0, 255)
+        for step in range(a.steps):
+            ks = [keys[int(rng.integers(len(keys)))] for _ in range(bs)]
+            if m == "tcn":
+                A_, P_, N_ = [], [], []
+                for k in ks:
+                    n = len(frames[k])
+                    i = int(rng.integers(0, max(1, n - T - 1)))
+                    far = [j for j in range(0, max(1, n - T)) if abs(j - i) >= 8] or [max(0, n - T)]
+                    A_.append(clip_from(k, i))
+                    P_.append(clip_from(k, i + 1))
+                    N_.append(clip_from(k, int(rng.choice(far))))
+                za, zp, zn = [F.normalize(head(net(to_clip(torch.stack(c))).mean(1)), dim=1) for c in (A_, P_, N_)]
+                loss = F.relu((za - zp).pow(2).sum(1) - (za - zn).pow(2).sum(1) + 0.2).mean()
+            elif m == "vip":
+                O0, Ot, Ot1, G = [], [], [], []
+                for k in ks:
+                    n = len(frames[k])
+                    s0 = int(rng.integers(0, max(1, n - 24 - T)))
+                    t_ = s0 + int(rng.integers(0, 22))
+                    O0.append(clip_from(k, s0))
+                    Ot.append(clip_from(k, t_))
+                    Ot1.append(clip_from(k, t_ + 1))
+                    G.append(clip_from(k, s0 + 24))
+                e0, et, et1, eg = [head(net(to_clip(torch.stack(c))).mean(1)) for c in (O0, Ot, Ot1, G)]
+                V = lambda e: -(e - eg).norm(dim=1)  # noqa: E731
+                gam = 0.98
+                loss = (1 - gam) * (-V(e0)).mean() + torch.logsumexp(-(-1 + gam * V(et1) - V(et)), 0) \
+                    - np.log(len(ks))
+            else:                                                                     # coclr
+                c1 = torch.stack([clip_at() for _ in range(bs)])
+                xa, xb = to_clip(c1), to_clip(c1.flip(3))                              # two views (flip)
+                da = to_clip(diff(c1))
+                db = to_clip(diff(c1.flip(3)))
+                q1 = F.normalize(head(net(xa).mean(1)), dim=1)
+                q2 = F.normalize(head2(net2(da).mean(1)), dim=1)
+                with torch.no_grad():
+                    p1 = F.normalize(kh1(k1(xb).mean(1)), dim=1)
+                    p2 = F.normalize(kh2(k2(db).mean(1)), dim=1)
+                lab = torch.zeros(bs, dtype=torch.long, device=dev)
+                l1 = torch.cat([(q1 * p1).sum(1, keepdim=True), q1 @ Q1.T], 1) / 0.1
+                l2 = torch.cat([(q2 * p2).sum(1, keepdim=True), q2 @ Q2.T], 1) / 0.1
+                if step < a.steps // 2:
+                    loss = F.cross_entropy(l1, lab) + F.cross_entropy(l2, lab)
+                else:                                                                  # co-training
+                    with torch.no_grad():
+                        nn2 = (p2 @ Q2.T).topk(5, 1).indices                           # neighbours by motion
+                        nn1 = (p1 @ Q1.T).topk(5, 1).indices                           # neighbours by RGB
+                        m1 = torch.zeros_like(l1).scatter_(1, nn2 + 1, 1.0)
+                        m1[:, 0] = 1
+                        m2 = torch.zeros_like(l2).scatter_(1, nn1 + 1, 1.0)
+                        m2[:, 0] = 1
+                    mil = lambda lg, mk: -(torch.logsumexp(lg.masked_fill(mk == 0, -1e4), 1)  # noqa: E731
+                                           - torch.logsumexp(lg, 1)).mean()
+                    loss = mil(l1, m1) + mil(l2, m2)
+                with torch.no_grad():
+                    Q1 = torch.cat([p1, Q1])[:2048]
+                    Q2 = torch.cat([p2, Q2])[:2048]
+            opt.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(params, 3.0)
+            opt.step()
+            sched.step()
+            if m == "coclr":
+                ema(k1, net, 0.99)
+                ema(k2, net2, 0.99)
+                ema(kh1, head, 0.99)
+                ema(kh2, head2, 0.99)
+            if step % 25 == 0:
+                run.log(step, loss=loss.item())
+            if run.out_of_time():
+                break
+    elif m == "videomoco":
         head = mlp(192, 512, 128).to(dev)
         k_net, k_head = copy.deepcopy(net), copy.deepcopy(head)
         vq = F.normalize(torch.randn(4096, 128, device=dev), dim=1)
     else:
         head = nn.Linear(192, n_cls).to(dev)
-    params = list(net.parameters()) + list(head.parameters())
-    opt = torch.optim.AdamW(params, 1.5e-4, weight_decay=0.05)
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda i: min(1.0, (i + 1) / 200))
-    for step in range(a.steps):
+    if m not in ("tcn", "vip", "coclr"):
+        params = list(net.parameters()) + list(head.parameters())
+        opt = torch.optim.AdamW(params, 1.5e-4, weight_decay=0.05)
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda i: min(1.0, (i + 1) / 200))
+    for step in (range(a.steps) if m not in ("tcn", "vip", "coclr") else []):
         if m == "videomoco":
             base = [clip_at() for _ in range(bs)]
             xk = to_clip(torch.stack(base))
